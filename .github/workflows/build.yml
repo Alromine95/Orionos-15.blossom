@@ -1,175 +1,46 @@
-name: Automated ProtonPlus ROM Builder (All Fixes Included)
+
+name: AERA Recovery Source Setup
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-
-env:
-  # =========================================================
-  # 1. FILL IN ONLY REPO_INIT & YOUR LOCAL MANIFEST BELOW
-  # =========================================================
-  REPO_INIT: "repo init -u https://github.com/ProtonPlus-ORG/manifest -b tm-qpr3"
-  LUNCH_TARGET: "proton_blossom-eng"
-  BUILD_COMMAND: "m otapackage"
 
 jobs:
-  build-rom:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 355
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Reclaim Runner Disk Space (~20GB)
-        uses: rokibhasansagar/slimhub_actions@main
-
-      # ---------------------------------------------------------
-      # 2. SETUP 200GB BTRFS ZSTD COMPRESSION + ZSWAP (JUGAAD)
-      # ---------------------------------------------------------
-      - name: Setup Compressed Btrfs Workspace & Memory
+      - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            btrfs-progs git aria2 python3 python-is-python3 bc bison build-essential \
-            curl flex g++-multilib gcc-multilib gnupg gperf imagemagick \
-            lib32ncurses-dev lib32readline-dev lib32z1-dev liblz4-tool \
-            libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
-            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
-            zlib1g-dev unzip
+          sudo apt-get install -y git git-lfs repo
 
-          sudo curl -fsSL "https://storage.googleapis.com/git-repo-downloads/repo" | base64 -d | sudo tee /usr/local/bin/repo > /dev/null
-          sudo chmod a+rx /usr/local/bin/repo
-          head -n 1 /usr/local/bin/repo
-          repo --version
-
-          # Configure Git Identity safely
-          git config --global user.name "abhinav"
-          git config --global user.email "abhinav@example.com"
-          repo --version
-
-
-          # Create 200GB sparse Btrfs mount with ZSTD compression & async discard
-          sudo mkdir -p /mnt/workspace/build
-          sudo chown -R "$USER:$USER" /mnt/workspace
-          truncate -s 200G /mnt/workspace/rom.img
-          mkfs.btrfs -f /mnt/workspace/rom.img
-          sudo mount -o loop,compress=zstd:3,noatime,discard=async /mnt/workspace/rom.img /mnt/workspace/build
-          sudo chown -R "$USER:$USER" /mnt/workspace/build
-
-          # Enable built-in kernel zswap + compact 6GB swapfile (Azure kernel safe)
-          sudo swapoff -a || true
-          sudo rm -f /swapfile /mnt/swapfile
-          echo 1 | sudo tee /sys/module/zswap/parameters/enabled || true
-          echo zstd | sudo tee /sys/module/zswap/parameters/compressor || true
-          sudo fallocate -l 6G /mnt/workspace/swapfile
-          sudo chmod 600 /mnt/workspace/swapfile
-          sudo mkswap /mnt/workspace/swapfile
-          sudo swapon /mnt/workspace/swapfile
-
-          df -h / /mnt/workspace/build
-          free -h
-
-      # ---------------------------------------------------------
-      # 3. REPO INIT + LOCAL MANIFEST + SHALLOW SYNC + AUTO-PATCHES
-      # ---------------------------------------------------------
-      - name: Initialize, Sync & Auto-Patch Device Tree
-        working-directory: /mnt/workspace/build
+      - name: Configure Git
         run: |
-          $REPO_INIT
+          git config --global user.name "AERA Builder"
+          git config --global user.email "builder@example.com"
+          git lfs install
 
-          # Paste your local manifest XML right between the EOF lines below:
-          mkdir -p .repo/local_manifests
-          cat << 'EOF' > .repo/local_manifests/roomservice.xml
-          <?xml version="1.0" encoding="UTF-8"?>
-          <manifest>
-
-          <remote name="t25" fetch="https://github.com/TelegramAt25" />
-          <remote name="25ji" fetch="https://github.com/25ji-Telegram-de" />
-          <remote name="astechpro20" fetch="https://github.com/AsTechpro20" />
-          <remote name="LOS" fetch="https://github.com/LineageOS" />
-
-          <!-- Device Trees -->
-          <project path="device/xiaomi/blossom" name="android_device_xiaomi_blossom" remote="astechpro20" revision="lineage-20" />
-
-          <!-- SELinux Policies -->
-          <project path="device/mediatek/sepolicy_vndr" name="android_device_mediatek_sepolicy_vndr" remote="LOS" revision="lineage-20" />
-  
-          <!-- Hardware Supports -->
-          <project path="hardware/mediatek" name="android_hardware_mediatek" remote="t25" revision="lineage-20_blossom" />
-
-          <!-- Kernel Trees -->
-          <project path="device/xiaomi/blossom-kernel" name="device_xiaomi_blossom-kernel" remote="t25" revision="lineage-20">
-           <linkfile src="headers" dest="kernel/xiaomi/blossom" />
-          </project>
-
-          <!-- Vendor Trees -->
-          <project path="vendor/xiaomi/blossom" name="proprietary_vendor_xiaomi_blossom" remote="t25" revision="lineage-20" />
-
-          <!-- RevampedFMRadio -->
-          <project path="packages/apps/RevampedFMRadio" name="android_packages_apps_RevampedFMRadio" remote="25ji" revision="tomfoolery" />
-
-          </manifest>
-          EOF
-
-          # Fast shallow sync + guaranteed local checkout
-          repo sync -c -j$(nproc --all) --force-sync --no-tags --no-clone-bundle --prune --optimized-fetch || true
-          repo sync -l -j$(nproc --all) --force-sync || true
-
-
-          # Fix 2: Auto-convert lineage_blossom -> proton_blossom & rewrite common.mk paths
-          if [ -d "device/xiaomi/blossom" ]; then
-            cd device/xiaomi/blossom
-            [ -f "lineage_blossom.mk" ] && mv lineage_blossom.mk proton_blossom.mk
-            sed -i 's/lineage_blossom/proton_blossom/g' AndroidProducts.mk proton_blossom.mk
-            find . -type f -exec sed -i \
-              -e 's|vendor/lineage/config/common_full_phone.mk|vendor/proton/config/common.mk|g' \
-              -e 's|vendor/lineage/config/common.mk|vendor/proton/config/common.mk|g' \
-              -e 's|vendor/lineage|vendor/proton|g' {} +
-            cd /mnt/workspace/build
-          fi
-
-      # ---------------------------------------------------------
-      # 4. WIPE .REPO & TRIM BLOCKS (SAVES ~35-45 GB)
-      # ---------------------------------------------------------
-      - name: Delete .repo and Reclaim Disk Space
+      - name: Initialize AERA Recovery
         run: |
-          rm -rf /mnt/workspace/build/.repo
-          sudo fstrim -v /mnt/workspace/build
-          df -h / /mnt/workspace/build
+          mkdir -p ~/aera
+          cd ~/aera
+          repo init -u https://github.com/AERA-Recovery/android_manifest.git -b aera-16.0 --git-lfs
 
-      # ---------------------------------------------------------
-      # 5. COMPILE ROM
-      # ---------------------------------------------------------
-      - name: Build ROM
-        working-directory: /mnt/workspace/build
+      - name: Sync AERA sources
         run: |
-          export USE_CCACHE=0
-          export GIT_DISCOVERY_ACROSS_FILESYSTEM=1
-          . build/envsetup.sh
-          lunch "$LUNCH_TARGET"
-          $BUILD_COMMAND -j12
+          cd ~/aera
+          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
-      # ---------------------------------------------------------
-      # 6. UPLOAD FINISHED ZIP AUTOMATICALLY TO PIXELDRAIN & GOFILE
-      # ---------------------------------------------------------
-      - name: Upload ROM ZIP
-        working-directory: /mnt/workspace/build
+      - name: Clone blossom device tree
         run: |
-          ZIP_FILE=$(ls -t out/target/product/blossom/*.zip | grep -v "ota" | head -n 1)
-          [ -z "$ZIP_FILE" ] && ZIP_FILE=$(ls -t out/target/product/blossom/*.zip | head -n 1)
+          cd ~/aera
+          git clone https://github.com/Alromine95/android_device_xiaomi_blossom-OFOX.git \
+            -b aera-16.0 device/xiaomi/blossom
 
-          echo "=============================================="
-          echo "FOUND ROM ZIP: $ZIP_FILE"
-          echo "=============================================="
-
-          echo "Uploading to PixelDrain..."
-          curl -T "$ZIP_FILE" https://pixeldrain.com
-          echo ""
-
-          echo "Uploading backup copy to GoFile..."
-          SERVER=$(curl -s https://gofile.io | grep -o '"name":"[^"]*"' | head -n 1 | cut -d'"' -f4)
-          curl -F "file=@$ZIP_FILE" "https://${SERVER}.gofile.io/contents/uploadfile"
-          echo ""
+      - name: Setup completed
+        run: |
+          cd ~/aera
+          echo "AERA Recovery source setup completed!"
+          echo "Workspace: $(pwd)"
+          df -h .
