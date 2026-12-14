@@ -1,0 +1,355 @@
+name: Blossom AERA Recovery Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      notification_mode:
+        description: "Select Telegram notification mode"
+        required: true
+        type: choice
+        default: quiet
+        options:
+          - quiet
+          - loud
+
+jobs:
+  build:
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    env:
+      SYNC_URL: https://github.com/AERA-Recovery/android_manifest.git
+      MANIFEST_BRANCH: "aera-16.0"
+      DEVICE_TREE_URL: https://github.com/Alromine95/android_device_xiaomi_blossom-OFOX.git
+      DEVICE_TREE_WEB_URL: https://github.com/Alromine95/android_device_xiaomi_blossom-OFOX
+      DEVICE_TREE_BRANCH: "aera-16.0"
+      DEVICE_PATH: device/xiaomi/blossom
+      DEVICE_NAME: blossom
+      AERA_BUILD_DEVICE: blossom
+      BUILD_TARGET: recovery
+      TELEGRAM_CHAT_ID: ${{ inputs.notification_mode == 'quiet' && '-1003969681826' || '-1003969681826' }}
+      TZ: Asia/Kolkata
+
+    steps:
+      - name: Cleanup
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Create Telegram sender script
+        shell: bash
+        run: |
+          cat <<'EOF' > /tmp/send_msg.sh
+          #!/usr/bin/env bash
+          MSG="$(printf '%b' "${1:-}")"
+          curl -sS --fail \
+            -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            --data-urlencode "chat_id=${{ env.TELEGRAM_CHAT_ID }}" \
+            --data-urlencode "text=${MSG}" \
+            -d "parse_mode=Markdown" \
+            -d "disable_web_page_preview=true" \
+            >/dev/null 2>&1 || true
+          EOF
+          chmod +x /tmp/send_msg.sh
+
+      - name: Set Swap Space
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 10
+
+      - name: Enable zram
+        shell: bash
+        run: |
+          sudo modprobe zram
+          ZRAM_DEV=$(sudo zramctl --find --size 12G --algorithm zstd)
+          sudo mkswap "$ZRAM_DEV"
+          sudo swapon -p 100 "$ZRAM_DEV"
+          swapon --show
+
+      - name: Initialize workspace
+        id: pwd
+        shell: bash
+        run: |
+          /tmp/send_msg.sh "🚀 *Starting AERA build* for ${{ env.DEVICE_NAME }} (${{ env.DEVICE_TREE_BRANCH }})\n🔗 [View Workflow Run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          mkdir -p "$GITHUB_WORKSPACE/workspace"
+          echo "workspace-folder=$GITHUB_WORKSPACE/workspace" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies and repo tool
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git aria2 ccache python3 python-is-python3 bc bison build-essential \
+            curl flex g++-multilib gcc-multilib gnupg gperf imagemagick \
+            lib32ncurses-dev lib32readline-dev lib32z1-dev liblz4-tool \
+            libncurses-dev libsdl2-dev libssl-dev libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
+            zlib1g-dev unzip openssh-server tmux
+
+          sudo curl -fL --retry 5 --retry-delay 2 \
+            -o /usr/local/bin/repo \
+            https://storage.googleapis.com/git-repo-downloads/repo
+          sudo chmod 0755 /usr/local/bin/repo
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/local/bin:$PATH"
+          repo --version
+
+      - name: Install JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: "21"
+
+      - name: Sync AERA sources
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/send_msg.sh "🌐 Syncing AERA sources..."
+          mkdir -p "${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}"
+          cd "${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}"
+          export PATH="/usr/local/bin:$PATH"
+          repo init --depth=1 -u "${{ env.SYNC_URL }}" -b "${{ env.MANIFEST_BRANCH }}"
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j"$(nproc)"
+
+      - name: Get latest bootable/recovery commit
+        id: recovery_commit
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}/bootable/recovery"
+          RECOVERY_COMMIT=$(git rev-parse --short=7 HEAD)
+          echo "RECOVERY_COMMIT=$RECOVERY_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Latest bootable/recovery commit: $RECOVERY_COMMIT"
+          /tmp/send_msg.sh "🔁 bootable/recovery: [${RECOVERY_COMMIT}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${RECOVERY_COMMIT})"
+
+      - name: Clone Blossom device tree
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/send_msg.sh "🌲 Cloning Blossom device tree from branch ${{ env.DEVICE_TREE_BRANCH }}..."
+          mkdir -p "$(dirname "${{ env.DEVICE_PATH }}")"
+          git clone --depth=1 --single-branch \
+            -b "${{ env.DEVICE_TREE_BRANCH }}" \
+            "${{ env.DEVICE_TREE_URL }}" \
+            "${{ env.DEVICE_PATH }}"
+
+      - name: Detect Blossom lunch target
+        id: product
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DT="${{ env.DEVICE_PATH }}"
+
+          # AERA 16 device trees commonly expose twrp_<device>-bp2a-eng.
+          if grep -RqsE '^[[:space:]]*PRODUCT_NAME[[:space:]]*:?=[[:space:]]*twrp_blossom([[:space:]]|$)' "$DT" --include='*.mk'; then
+            PRODUCT_NAME="twrp_blossom"
+          elif grep -RqsE '^[[:space:]]*PRODUCT_NAME[[:space:]]*:?=[[:space:]]*aera_blossom([[:space:]]|$)' "$DT" --include='*.mk'; then
+            PRODUCT_NAME="aera_blossom"
+          else
+            echo "ERROR: Could not find PRODUCT_NAME for Blossom in $DT."
+            echo "Available product declarations:"
+            grep -RhnE '^[[:space:]]*PRODUCT_NAME[[:space:]]*:?[=]' "$DT" --include='*.mk' || true
+            exit 1
+          fi
+
+          LUNCH_TARGET="${PRODUCT_NAME}-bp2a-eng"
+          echo "lunch_target=$LUNCH_TARGET" >> "$GITHUB_OUTPUT"
+          echo "Detected lunch target: $LUNCH_TARGET"
+
+      - name: Get latest device tree commit
+        id: devtree_commit
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}/${{ env.DEVICE_PATH }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          LATEST_COMMIT=$(git rev-parse --short=7 HEAD)
+          echo "LATEST_COMMIT=$LATEST_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Latest device tree commit: $LATEST_COMMIT"
+          /tmp/send_msg.sh "🌲 Device tree: [${LATEST_COMMIT}](${{ env.DEVICE_TREE_WEB_URL }}/tree/${LATEST_COMMIT})"
+
+      - name: Show system resources
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+        shell: bash
+        run: |
+          echo "CPU cores:"
+          nproc
+          echo
+          echo "Memory:"
+          free -h
+          echo
+          echo "Swap:"
+          swapon --show
+          echo
+          echo "Disk:"
+          df -h
+
+      - name: Build Blossom recovery
+        working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/send_msg.sh "⚙️ Building AERA Recovery for ${{ env.DEVICE_NAME }} with ${{ steps.product.outputs.lunch_target }}..."
+          cd "${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}"
+
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          # Forward the memory settings to Soong when this source version
+          # contains the expected invocationEnv block.
+          soong_path = Path("build/soong/ui/build/soong.go")
+          if not soong_path.is_file():
+              raise SystemExit(f"Missing expected Soong file: {soong_path}")
+
+          soong_src = soong_path.read_text()
+          soong_target = '\tinvocationEnv := make(map[string]string)\n'
+          soong_inject = (
+              '\tinvocationEnv := make(map[string]string)\n'
+              '\tfor _, k := range []string{"GOMEMLIMIT", "GOGC"} {\n'
+              '\t\tif v := os.Getenv(k); v != "" {\n'
+              '\t\t\tinvocationEnv[k] = v\n'
+              '\t\t}\n'
+              '\t}\n'
+          )
+          if 'invocationEnv[k] = v' not in soong_src:
+              if soong_target not in soong_src:
+                  raise SystemExit("Soong invocationEnv patch point was not found")
+              soong_path.write_text(soong_src.replace(soong_target, soong_inject, 1))
+              print("Patched Soong to forward GOMEMLIMIT and GOGC")
+          else:
+              print("Soong memory environment forwarding is already present")
+
+          # Try the multi-fd Gralloc import fix used by the source workflow.
+          gpu_path = Path("bootable/recovery/aeraui/core/gpu_renderer.cpp")
+          if not gpu_path.is_file():
+              print(f"GPU renderer not present at {gpu_path}; skipping optional patch")
+          else:
+              gpu_src = gpu_path.read_text()
+              gpu_target = (
+                  '    GRDrmBufferInfo info{};\n'
+                  '    info.dma_buf_fd = handle->data[0];\n'
+                  '    info.width = static_cast<int>(actual.width);\n'
+                  '    info.height = static_cast<int>(actual.height);\n'
+                  '    info.pitch = static_cast<int>(actual.stride * 4U);\n'
+                  '    info.drm_format = kDrmFormatAbgr8888;\n'
+                  '    if (import_scanout(&info, &scanouts_[i]) != 0) {\n'
+                  '      __android_log_print(ANDROID_LOG_WARN, kLogTag,\n'
+                  '                          "DRM rejected native scanout %u (%ux%u stride %u)",\n'
+                  '                          i, actual.width, actual.height, actual.stride);\n'
+                  '      Shutdown();\n'
+                  '      return false;\n'
+                  '    }\n'
+              )
+              gpu_inject = (
+                  '    GRDrmBufferInfo info{};\n'
+                  '    info.width = static_cast<int>(actual.width);\n'
+                  '    info.height = static_cast<int>(actual.height);\n'
+                  '    info.pitch = static_cast<int>(actual.stride * 4U);\n'
+                  '    info.drm_format = kDrmFormatAbgr8888;\n'
+                  '    int import_rc = -1;\n'
+                  '    for (int fd_index = 0; fd_index < handle->numFds; ++fd_index) {\n'
+                  '      info.dma_buf_fd = handle->data[fd_index];\n'
+                  '      import_rc = import_scanout(&info, &scanouts_[i]);\n'
+                  '      if (import_rc == 0) break;\n'
+                  '    }\n'
+                  '    if (import_rc != 0) {\n'
+                  '      __android_log_print(ANDROID_LOG_WARN, kLogTag,\n'
+                  '                          "DRM rejected native scanout %u (%ux%u stride %u, fds %d, rc %d)",\n'
+                  '                          i, actual.width, actual.height, actual.stride,\n'
+                  '                          handle->numFds, import_rc);\n'
+                  '      Shutdown();\n'
+                  '      return false;\n'
+                  '    }\n'
+              )
+              if 'fd_index < handle->numFds' in gpu_src:
+                  print("GPU multi-fd Gralloc patch is already present")
+              elif gpu_target in gpu_src:
+                  gpu_path.write_text(gpu_src.replace(gpu_target, gpu_inject, 1))
+                  print("Applied GPU multi-fd Gralloc patch")
+              else:
+                  print("GPU patch context differs; skipped optional patch")
+          PYEOF
+
+          export AERA_BUILD_DEVICE="${{ env.AERA_BUILD_DEVICE }}"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export _JAVA_OPTIONS="-Xmx4g"
+          export GOMEMLIMIT="12GiB"
+          export GOGC="40"
+          export PATH="/usr/local/bin:$PATH"
+
+          source build/envsetup.sh
+          lunch "${{ steps.product.outputs.lunch_target }}"
+
+          JOBS=$(( $(nproc --all) > 2 ? $(nproc --all) - 1 : 1 ))
+          echo "Building with -j${JOBS}"
+
+          set +e
+          mka adbd "${BUILD_TARGET}image" -j"${JOBS}"
+          BUILD_STATUS=$?
+          set -e
+
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "Build exited with code $BUILD_STATUS"
+            echo "Recent OOM/kernel kill messages (if any):"
+            sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 20 || true
+            /tmp/send_msg.sh "❌ Build failed (exit code ${BUILD_STATUS}) for ${{ env.DEVICE_NAME }} (${{ env.DEVICE_TREE_BRANCH }})\n🔗 [View Workflow Run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            exit "$BUILD_STATUS"
+          fi
+
+          RECOVERY_IMAGE="out/target/product/${{ env.DEVICE_NAME }}/recovery.img"
+          if [ ! -s "$RECOVERY_IMAGE" ]; then
+            echo "Build command succeeded, but $RECOVERY_IMAGE was not created."
+            find "out/target/product/${{ env.DEVICE_NAME }}" -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true
+            exit 1
+          fi
+          echo "Recovery image created: $RECOVERY_IMAGE"
+
+      - name: Show system resources after build
+        if: always()
+        shell: bash
+        run: |
+          if [ -x /tmp/send_msg.sh ]; then
+            /tmp/send_msg.sh "📊 Checking runner resources after build..."
+          fi
+          echo "CPU cores:"
+          nproc
+          echo
+          echo "Memory:"
+          free -h
+          echo
+          echo "Swap:"
+          swapon --show
+          echo
+          echo "Disk:"
+          df -h
+
+      - name: Upload Blossom recovery to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            ${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}/out/target/product/${{ env.DEVICE_NAME }}/recovery.img
+            ${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
+            ${{ steps.pwd.outputs.workspace-folder }}/${{ env.MANIFEST_BRANCH }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          fail_on_unmatched_files: false
+          name: blossom-${{ env.DEVICE_TREE_BRANCH }}-${{ steps.devtree_commit.outputs.LATEST_COMMIT }}
+          tag_name: ${{ github.run_id }}
+          body: |
+            Manifest: ${{ env.MANIFEST_BRANCH }}
+            Device: ${{ env.DEVICE_NAME }}
+            Build target: ${{ env.BUILD_TARGET }}image
+            Lunch target: ${{ steps.product.outputs.lunch_target }}
+            Device tree branch: ${{ env.DEVICE_TREE_BRANCH }}
+            Device tree commit: [${{ steps.devtree_commit.outputs.LATEST_COMMIT }}](${{ env.DEVICE_TREE_WEB_URL }}/tree/${{ steps.devtree_commit.outputs.LATEST_COMMIT }})
+            bootable/recovery commit: [${{ steps.recovery_commit.outputs.RECOVERY_COMMIT }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.RECOVERY_COMMIT }})
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Release
+        if: success()
+        shell: bash
+        run: |
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${{ github.run_id }}"
+          /tmp/send_msg.sh "📦 *Blossom AERA build complete!*\n🔗 [Download](${RELEASE_URL})\n🌲 Device tree branch: ${{ env.DEVICE_TREE_BRANCH }}\n🌲 Device tree commit: [${{ steps.devtree_commit.outputs.LATEST_COMMIT }}](${{ env.DEVICE_TREE_WEB_URL }}/tree/${{ steps.devtree_commit.outputs.LATEST_COMMIT }})\n🔁 bootable/recovery commit: [${{ steps.recovery_commit.outputs.RECOVERY_COMMIT }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.RECOVERY_COMMIT }})"
