@@ -13,14 +13,12 @@ jobs:
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           df -h
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-
           sudo apt-get install -y \
             git git-lfs curl wget \
             bc bison build-essential ccache \
@@ -28,13 +26,21 @@ jobs:
             gnupg gperf imagemagick \
             lib32readline-dev lib32z1-dev \
             libelf-dev liblz4-dev liblz4-1 \
-            libncurses-dev \
-            libssl-dev libxml2-utils \
+            libncurses-dev libssl-dev libxml2-utils \
             lzop pngcrush rsync schedtool \
             squashfs-tools xsltproc zip zlib1g-dev \
             python3 python-is-python3
 
           git lfs install
+
+      - name: Install Google Repo
+        run: |
+          sudo curl -fsSL \
+            https://storage.googleapis.com/git-repo-downloads/repo \
+            -o /usr/local/bin/repo
+
+          sudo chmod a+x /usr/local/bin/repo
+          repo version
 
       - name: Initialize AERA Recovery
         run: |
@@ -44,6 +50,7 @@ jobs:
           repo init \
             -u https://github.com/AERA-Recovery/android_manifest.git \
             -b aera-16.0 \
+            --depth=1 \
             --git-lfs
 
       - name: Sync AERA sources
@@ -61,8 +68,9 @@ jobs:
           cd ~/aera
 
           git clone \
-            https://github.com/Alromine95/android_device_xiaomi_blossom-OFOX.git \
             -b aera-16.0 \
+            --depth=1 \
+            https://github.com/Alromine95/android_device_xiaomi_blossom-OFOX.git \
             device/xiaomi/blossom
 
       - name: Build AERA Recovery
@@ -70,9 +78,7 @@ jobs:
           cd ~/aera
 
           source build/envsetup.sh
-
           lunch aera_blossom-bp2a-eng
-
           m recoveryimage -j$(nproc --all)
 
       - name: Upload recovery image
